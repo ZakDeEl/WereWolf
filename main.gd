@@ -1,33 +1,33 @@
 extends Control
 
-const URL := "https://api.groq.com/openai/v1/audio/translations"
+const API := "https://api.groq.com/openai/v1/"
+const STT_MODEL := "whisper-large-v3-turbo"
+const LLM_MODEL := "openai/gpt-oss-120b"
 const KEY_FILE := "user://key.txt"
-const END_SILENCE := 0.7   # sentence end
-const FLUSH_SILENCE := 4.0 # play last sentence after this
-const MAX_LEN := 12.0
+const END_SILENCE := 0.6
+const MAX_LEN := 10.0
 const OUT_RATE := 16000
 
 var capture: AudioEffectCapture
 var mic: AudioStreamPlayer
 var http: HTTPRequest
 var key_edit: LineEdit
-var speaker_mode: CheckButton
+var context_edit: LineEdit
 var level: ProgressBar
 var threshold: HSlider
-var log_box: RichTextLabel
 var status: Label
-var ping: HTTPRequest
+var log_box: RichTextLabel
 var button: Button
 
 var running := false
 var busy := false
+var stage := ""          # "stt" or "llm"
+var thai := ""
+var history: Array = []  # [thai, english]
+var queue: Array = []    # wav data
 var segment := PackedVector2Array()
 var voiced := 0.0
 var silence := 0.0
-var idle := 0.0
-var captured := 0
-var to_translate: Array = []  # {id, wav}
-var to_speak: Array = []      # {id, text}
 
 func _ready() -> void:
 	_build_ui()
@@ -42,15 +42,10 @@ func _ready() -> void:
 	mic.bus = "Rec"
 	add_child(mic)
 	http = HTTPRequest.new()
-	http.timeout = 60
+	http.timeout = 30
 	http.use_threads = true
 	http.request_completed.connect(_on_done)
 	add_child(http)
-	ping = HTTPRequest.new()
-	ping.timeout = 20
-	ping.use_threads = true
-	ping.request_completed.connect(_on_ping)
-	add_child(ping)
 	if FileAccess.file_exists(KEY_FILE):
 		key_edit.text = FileAccess.get_file_as_string(KEY_FILE)
 	OS.request_permission("android.permission.RECORD_AUDIO")
@@ -67,12 +62,9 @@ func _build_ui() -> void:
 	key_edit.placeholder_text = "Groq API key"
 	key_edit.secret = true
 	box.add_child(key_edit)
-	speaker_mode = CheckButton.new()
-	speaker_mode.text = "Speaker mode (no earphone)"
-	box.add_child(speaker_mode)
-	var l := Label.new()
-	l.text = "Mic level / noise threshold"
-	box.add_child(l)
+	context_edit = LineEdit.new()
+	context_edit.placeholder_text = "Situation (e.g. work, market)"
+	box.add_child(context_edit)
 	level = ProgressBar.new()
 	level.max_value = 0.2
 	level.step = 0.001
@@ -88,14 +80,9 @@ func _build_ui() -> void:
 	box.add_child(threshold)
 	button = Button.new()
 	button.text = "START"
-	button.custom_minimum_size.y = 110
+	button.custom_minimum_size.y = 100
 	button.pressed.connect(_toggle)
 	box.add_child(button)
-	var test := Button.new()
-	test.text = "TEST VOICE"
-	test.custom_minimum_size.y = 80
-	test.pressed.connect(func(): _speak("Hello. The voice is working."))
-	box.add_child(test)
 	status = Label.new()
 	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.add_child(status)
@@ -107,60 +94,28 @@ func _build_ui() -> void:
 	log_box.add_theme_font_size_override("normal_font_size", 40)
 	panel.add_child(log_box)
 
-func _log(s: String) -> void:
-	status.text = s
-
-func _speak(text: String) -> void:
-	var voices := DisplayServer.tts_get_voices_for_language("en")
-	if voices.is_empty():
-		_log("No English TTS voice on this phone")
-		return
-	DisplayServer.tts_speak(text, voices[0])
-
-func _explain(result: int, code: int) -> String:
-	if result == HTTPRequest.RESULT_TIMEOUT:
-		return "Timeout: cannot reach Groq. Try other Wi-Fi/data or VPN"
-	if result != HTTPRequest.RESULT_SUCCESS:
-		return "Network error %d" % result
-	if code == 401:
-		return "Wrong API key (401)"
-	if code == 403:
-		return "Blocked by Groq (403). Try VPN"
-	if code == 429:
-		return "Too many requests (429). Wait a minute"
-	return "HTTP error %d" % code
-
-func _on_ping(result: int, code: int, _h: PackedStringArray, _b: PackedByteArray) -> void:
-	if result == HTTPRequest.RESULT_SUCCESS and code == 200:
-		_log("Groq connected. Listening...")
-	else:
-		_log(_explain(result, code))
-
 func _toggle() -> void:
 	if not running:
 		if key_edit.text.strip_edges() == "":
-			_log("Enter API key first")
+			status.text = "Enter API key first"
 			return
 		if OS.get_name() == "Android" and not OS.request_permission("android.permission.RECORD_AUDIO"):
-			_log("Allow microphone, then press START again")
+			status.text = "Allow microphone, then press START again"
 			return
 		var f := FileAccess.open(KEY_FILE, FileAccess.WRITE)
 		f.store_string(key_edit.text.strip_edges())
 		f.close()
-		_log("Checking connection...")
-		ping.cancel_request()
-		ping.request("https://api.groq.com/openai/v1/models", ["Authorization: Bearer " + key_edit.text.strip_edges()])
 		capture.clear_buffer()
 		mic.play()
+		status.text = "Listening... (VPN on)"
 	else:
 		mic.stop()
 		http.cancel_request()
-		DisplayServer.tts_stop()
 		busy = false
-		to_translate.clear()
-		to_speak.clear()
-		captured = 0
+		stage = ""
+		queue.clear()
 		_reset_segment()
+		status.text = "Stopped"
 	running = not running
 	button.text = "STOP" if running else "START"
 
@@ -169,21 +124,18 @@ func _reset_segment() -> void:
 	voiced = 0.0
 	silence = 0.0
 
-func _process(delta: float) -> void:
+func _process(_delta: float) -> void:
 	if not running:
 		return
 	_listen()
-	_translate_next()
-	_speak_next(delta)
+	if not busy and not queue.is_empty():
+		_transcribe(queue.pop_front())
 
 func _listen() -> void:
 	var n := capture.get_frames_available()
 	if n <= 0:
 		return
 	var buf := capture.get_buffer(n)
-	if speaker_mode.button_pressed and DisplayServer.tts_is_speaking():
-		_reset_segment()
-		return
 	var rate := AudioServer.get_mix_rate()
 	var sum := 0.0
 	for v in buf:
@@ -196,17 +148,13 @@ func _listen() -> void:
 	if rms > threshold.value:
 		voiced += dur
 		silence = 0.0
-		idle = 0.0
 	else:
 		silence += dur
-		idle += dur
 		if voiced == 0.0 and segment.size() > rate * 0.3:
 			segment = segment.slice(segment.size() - int(rate * 0.3))
-	var too_long := segment.size() > rate * MAX_LEN
-	if (voiced > 0.0 and silence >= END_SILENCE) or too_long:
+	if (voiced > 0.0 and silence >= END_SILENCE) or segment.size() > rate * MAX_LEN:
 		if voiced >= 0.4:
-			to_translate.append({"id": captured, "wav": _to_wav(segment, rate)})
-			captured += 1
+			queue.append(_to_wav(segment, rate))
 		_reset_segment()
 
 func _to_wav(frames: PackedVector2Array, rate: float) -> PackedByteArray:
@@ -236,44 +184,58 @@ func _to_wav(frames: PackedVector2Array, rate: float) -> PackedByteArray:
 	h.append_array(pcm)
 	return h
 
-func _translate_next() -> void:
-	if busy or to_translate.is_empty():
-		return
+func _auth() -> String:
+	return "Authorization: Bearer " + key_edit.text.strip_edges()
+
+func _transcribe(wav: PackedByteArray) -> void:
 	var b := "----godotboundary"
 	var body := PackedByteArray()
-	for field in [["model", "whisper-large-v3"], ["response_format", "json"], ["temperature", "0"]]:
+	for field in [["model", STT_MODEL], ["language", "th"], ["response_format", "json"], ["temperature", "0"]]:
 		body.append_array(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % [b, field[0], field[1]]).to_utf8_buffer())
 	body.append_array(("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n" % b).to_utf8_buffer())
-	body.append_array(to_translate[0].wav)
+	body.append_array(wav)
 	body.append_array(("\r\n--%s--\r\n" % b).to_utf8_buffer())
-	var headers := ["Authorization: Bearer " + key_edit.text.strip_edges(), "Content-Type: multipart/form-data; boundary=" + b]
-	busy = http.request_raw(URL, headers, HTTPClient.METHOD_POST, body) == OK
+	stage = "stt"
+	var err := http.request_raw(API + "audio/transcriptions", [_auth(), "Content-Type: multipart/form-data; boundary=" + b], HTTPClient.METHOD_POST, body)
+	busy = err == OK
+
+func _translate() -> void:
+	var prompt := "You are an interpreter. Translate the latest spoken Thai into natural, everyday English as a native speaker would say it. Use earlier lines only as context. The text comes from speech recognition, so fix obvious mishearings. Never add information. Reply with the English only."
+	if context_edit.text.strip_edges() != "":
+		prompt += " Situation: " + context_edit.text.strip_edges()
+	var messages := [{"role": "system", "content": prompt}]
+	for h in history:
+		messages.append({"role": "user", "content": h[0]})
+		messages.append({"role": "assistant", "content": h[1]})
+	messages.append({"role": "user", "content": thai})
+	var data := {"model": LLM_MODEL, "messages": messages, "reasoning_effort": "low", "include_reasoning": false, "temperature": 0.3, "max_completion_tokens": 600}
+	stage = "llm"
+	var err := http.request(API + "chat/completions", [_auth(), "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(data))
+	busy = err == OK
 
 func _on_done(result: int, code: int, _h: PackedStringArray, body: PackedByteArray) -> void:
 	busy = false
-	var item: Dictionary = to_translate.pop_front()
-	var text := ""
-	if result == HTTPRequest.RESULT_SUCCESS and code == 200:
-		var data = JSON.parse_string(body.get_string_from_utf8())
-		if data is Dictionary:
-			text = str(data.get("text", "")).strip_edges()
+	if result != HTTPRequest.RESULT_SUCCESS or code != 200:
+		if code == 429:
+			status.text = "Free limit reached (429). Wait a minute"
+		elif result != HTTPRequest.RESULT_SUCCESS:
+			status.text = "Cannot reach Groq. Check VPN (%d)" % result
+		else:
+			status.text = "%s error %d" % [stage, code]
+		return
+	var data = JSON.parse_string(body.get_string_from_utf8())
+	if not data is Dictionary:
+		return
+	if stage == "stt":
+		thai = str(data.get("text", "")).strip_edges()
+		if thai != "":
+			_translate()
 	else:
-		_log(_explain(result, code))
-	if text != "":
-		log_box.add_text(text + "\n\n")  # show at once
-		_log("Translated")
-	# keep empty items so the order stays correct
-	to_speak.append({"id": item.id, "text": text})
-
-func _speak_next(_delta: float) -> void:
-	if to_speak.is_empty() or DisplayServer.tts_is_speaking():
-		return
-	var next: Dictionary = to_speak[0]
-	# play sentence N after sentence N+1 is heard, or after a long pause
-	var next_heard: bool = captured >= next.id + 2
-	var long_pause := idle >= FLUSH_SILENCE
-	if not (next_heard or long_pause):
-		return
-	to_speak.pop_front()
-	if next.text != "":
-		_speak(next.text)
+		var english := str(data["choices"][0]["message"].get("content", "")).strip_edges()
+		if english == "":
+			return
+		log_box.add_text(english + "\n\n")
+		history.append([thai, english])
+		if history.size() > 4:
+			history.pop_front()
+		status.text = "Listening..."
