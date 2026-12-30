@@ -15,6 +15,8 @@ var speaker_mode: CheckButton
 var level: ProgressBar
 var threshold: HSlider
 var log_box: RichTextLabel
+var status: Label
+var ping: HTTPRequest
 var button: Button
 
 var running := false
@@ -40,9 +42,15 @@ func _ready() -> void:
 	mic.bus = "Rec"
 	add_child(mic)
 	http = HTTPRequest.new()
-	http.timeout = 30
+	http.timeout = 60
+	http.use_threads = true
 	http.request_completed.connect(_on_done)
 	add_child(http)
+	ping = HTTPRequest.new()
+	ping.timeout = 20
+	ping.use_threads = true
+	ping.request_completed.connect(_on_ping)
+	add_child(ping)
 	if FileAccess.file_exists(KEY_FILE):
 		key_edit.text = FileAccess.get_file_as_string(KEY_FILE)
 	OS.request_permission("android.permission.RECORD_AUDIO")
@@ -83,13 +91,50 @@ func _build_ui() -> void:
 	button.custom_minimum_size.y = 110
 	button.pressed.connect(_toggle)
 	box.add_child(button)
+	var test := Button.new()
+	test.text = "TEST VOICE"
+	test.custom_minimum_size.y = 80
+	test.pressed.connect(func(): _speak("Hello. The voice is working."))
+	box.add_child(test)
+	status = Label.new()
+	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	box.add_child(status)
+	var panel := PanelContainer.new()
+	panel.size_flags_vertical = SIZE_EXPAND_FILL
+	box.add_child(panel)
 	log_box = RichTextLabel.new()
-	log_box.size_flags_vertical = SIZE_EXPAND_FILL
 	log_box.scroll_following = true
-	box.add_child(log_box)
+	log_box.add_theme_font_size_override("normal_font_size", 40)
+	panel.add_child(log_box)
 
 func _log(s: String) -> void:
-	log_box.add_text(s + "\n")
+	status.text = s
+
+func _speak(text: String) -> void:
+	var voices := DisplayServer.tts_get_voices_for_language("en")
+	if voices.is_empty():
+		_log("No English TTS voice on this phone")
+		return
+	DisplayServer.tts_speak(text, voices[0])
+
+func _explain(result: int, code: int) -> String:
+	if result == HTTPRequest.RESULT_TIMEOUT:
+		return "Timeout: cannot reach Groq. Try other Wi-Fi/data or VPN"
+	if result != HTTPRequest.RESULT_SUCCESS:
+		return "Network error %d" % result
+	if code == 401:
+		return "Wrong API key (401)"
+	if code == 403:
+		return "Blocked by Groq (403). Try VPN"
+	if code == 429:
+		return "Too many requests (429). Wait a minute"
+	return "HTTP error %d" % code
+
+func _on_ping(result: int, code: int, _h: PackedStringArray, _b: PackedByteArray) -> void:
+	if result == HTTPRequest.RESULT_SUCCESS and code == 200:
+		_log("Groq connected. Listening...")
+	else:
+		_log(_explain(result, code))
 
 func _toggle() -> void:
 	if not running:
@@ -102,6 +147,9 @@ func _toggle() -> void:
 		var f := FileAccess.open(KEY_FILE, FileAccess.WRITE)
 		f.store_string(key_edit.text.strip_edges())
 		f.close()
+		_log("Checking connection...")
+		ping.cancel_request()
+		ping.request("https://api.groq.com/openai/v1/models", ["Authorization: Bearer " + key_edit.text.strip_edges()])
 		capture.clear_buffer()
 		mic.play()
 	else:
@@ -210,7 +258,10 @@ func _on_done(result: int, code: int, _h: PackedStringArray, body: PackedByteArr
 		if data is Dictionary:
 			text = str(data.get("text", "")).strip_edges()
 	else:
-		_log("Error %d / HTTP %d" % [result, code])
+		_log(_explain(result, code))
+	if text != "":
+		log_box.add_text(text + "\n\n")  # show at once
+		_log("Translated")
 	# keep empty items so the order stays correct
 	to_speak.append({"id": item.id, "text": text})
 
@@ -224,11 +275,5 @@ func _speak_next(_delta: float) -> void:
 	if not (next_heard or long_pause):
 		return
 	to_speak.pop_front()
-	if next.text == "":
-		return
-	_log(next.text)
-	var voices := DisplayServer.tts_get_voices_for_language("en")
-	if voices.is_empty():
-		_log("No English TTS voice on this phone")
-		return
-	DisplayServer.tts_speak(next.text, voices[0])
+	if next.text != "":
+		_speak(next.text)
